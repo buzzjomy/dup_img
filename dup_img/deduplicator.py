@@ -1094,10 +1094,16 @@ def find_internal_visual_duplicates(
     return matches
 
 
+DEFAULT_WITHIN_PHOTOS_ALBUM = "Duplicates in Apple Photos"
+
+
 def run_within_deduplication(
     *,
     target_dirs: list[Path],
     duplicates_dir: Path,
+    photos_library: Path | None = None,
+    photos_album: str = DEFAULT_WITHIN_PHOTOS_ALBUM,
+    add_photos_album: bool = True,
     media_filter: MediaFilter = "all",
     keep_strategy: KeepStrategy = "oldest",
     dry_run: bool = True,
@@ -1109,27 +1115,31 @@ def run_within_deduplication(
     video_extensions: frozenset[str] = DEFAULT_VIDEO_EXTENSIONS,
     progress: ProgressCallback = _default_progress,
 ) -> ScanSummary:
-    """Find duplicates within `target_dirs`, keeping 1 copy and moving extras to `duplicates_dir`."""
-    if not target_dirs:
-        raise ValueError("At least one directory (--within) is required.")
+    """Find duplicates within `target_dirs` and/or Apple Photos library, keeping 1 copy per group."""
+    if not target_dirs and photos_library is None:
+        raise ValueError(
+            "Provide at least one directory (--within) or enable --within-photos."
+        )
 
     resolved_targets = [p.expanduser().resolve() for p in target_dirs]
     resolved_dups = duplicates_dir.expanduser().resolve()
+    resolved_photos = photos_library.expanduser().resolve() if photos_library else None
 
     summary = ScanSummary(
         dry_run=dry_run,
         external_roots=[str(p) for p in resolved_targets],
         mac_roots=[],
-        photos_library=None,
+        photos_library=str(resolved_photos) if resolved_photos else None,
         duplicates_dir=str(resolved_dups),
         visual_mode=visual_mode,
         visual_threshold=visual_threshold,
         media_filter=media_filter,
         mode="within",
         keep_strategy=keep_strategy,
+        photos_album_name=photos_album if (resolved_photos and add_photos_album) else None,
     )
 
-    # 1. Scan target directory/drive (excluding the duplicates folder itself!).
+    # 1. Scan target directories (excluding the duplicates folder itself!).
     all_items: list[ImageEntry] = []
     seen_paths: set[Path] = set()
     for target_root in resolved_targets:
@@ -1149,12 +1159,48 @@ def run_within_deduplication(
                 seen_paths.add(item.path)
                 all_items.append(item)
 
-    summary.external_images_scanned = sum(1 for x in all_items if x.media_kind == "image")
-    summary.external_videos_scanned = sum(1 for x in all_items if x.media_kind == "video")
-    progress(
-        f"Found {summary.external_images_scanned:,} image(s) and "
-        f"{summary.external_videos_scanned:,} video(s)."
+    summary.external_images_scanned = sum(
+        1 for x in all_items if x.source_kind != "photos_library" and x.media_kind == "image"
     )
+    summary.external_videos_scanned = sum(
+        1 for x in all_items if x.source_kind != "photos_library" and x.media_kind == "video"
+    )
+    if resolved_targets:
+        progress(
+            f"Found {summary.external_images_scanned:,} image(s) and "
+            f"{summary.external_videos_scanned:,} video(s) in folder(s)."
+        )
+
+    # 1b. Optionally scan Apple Photos library (read-only).
+    if resolved_photos is not None:
+        progress(f"Scanning Apple Photos library (read-only): {resolved_photos}")
+        photos_result = scan_photos_library(
+            resolved_photos,
+            media_filter=media_filter,
+            extensions=extensions,
+            video_extensions=video_extensions,
+        )
+        for item in photos_result.images:
+            if item.path not in seen_paths:
+                seen_paths.add(item.path)
+                all_items.append(item)
+        summary.photos_library_images_scanned = sum(
+            1 for x in photos_result.images if x.media_kind == "image"
+        )
+        summary.photos_library_videos_scanned = sum(
+            1 for x in photos_result.images if x.media_kind == "video"
+        )
+        summary.photos_library_cloud_only_skipped = photos_result.cloud_only_skipped
+        summary.errors.extend(photos_result.warnings)
+        progress(
+            f"Found {summary.photos_library_images_scanned:,} local image(s) and "
+            f"{summary.photos_library_videos_scanned:,} local video(s) in Apple Photos"
+            + (
+                f" ({photos_result.cloud_only_skipped:,} cloud-only skipped)"
+                if photos_result.cloud_only_skipped
+                else ""
+            )
+        )
 
     if len(all_items) < 2:
         return summary
@@ -1193,17 +1239,18 @@ def run_within_deduplication(
 
     all_matches = sorted(
         [*exact_matches, *visual_matches],
-        key=lambda m: (m.mac_image.media_kind, str(m.mac_image.path)),
+        key=lambda m: (m.mac_image.source_kind, m.mac_image.media_kind, str(m.mac_image.path)),
     )
     if not all_matches:
         return summary
 
-    # 3. Plan and optionally move extra duplicate copies into `duplicates_dir`.
+    # 3. Plan and optionally execute moves (regular folders) / safe copy+album (Apple Photos).
     if not dry_run:
         resolved_dups.mkdir(parents=True, exist_ok=True)
 
     reserved_dests: set[Path] = set()
     multiple_roots = len(resolved_targets) > 1
+    photos_records_for_album: list[ActionRecord] = []
 
     for match in all_matches:
         dup_item = match.mac_image
@@ -1211,29 +1258,78 @@ def run_within_deduplication(
         dest = _plan_destination_path(dup_item, resolved_dups, multiple_roots, reserved_dests)
         summary.bytes_reclaimable += dup_item.size
 
-        record = ActionRecord(
-            source_path=str(dup_item.path),
-            destination_path=str(dest),
-            external_match_path=str(keeper_item.path),
-            source_kind=dup_item.source_kind,
-            match_kind=match.match_kind,
-            action="move",
-            file_size=dup_item.size,
-            media_kind=dup_item.media_kind,
-            sha256=match.sha256,
-            dhash=match.dhash,
-            hamming_distance=match.hamming_distance,
+        if dup_item.source_kind == "photos_library":
+            planned_action = (
+                "copy_and_album" if (add_photos_album and dup_item.photos_uuid) else "copy_only"
+            )
+            record = ActionRecord(
+                source_path=str(dup_item.path),
+                destination_path=str(dest),
+                external_match_path=str(keeper_item.path),
+                source_kind=dup_item.source_kind,
+                match_kind=match.match_kind,
+                action=planned_action,
+                file_size=dup_item.size,
+                media_kind=dup_item.media_kind,
+                sha256=match.sha256,
+                dhash=match.dhash,
+                hamming_distance=match.hamming_distance,
+                photos_uuid=dup_item.photos_uuid,
+                original_filename=dup_item.original_filename,
+            )
+            if not dry_run:
+                try:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(str(dup_item.path), str(dest))
+                    summary.photos_copied_to_duplicates += 1
+                    if planned_action == "copy_and_album":
+                        photos_records_for_album.append(record)
+                except OSError as exc:
+                    record.error = str(exc)
+                    record.action = "skipped"
+                    summary.errors.append(
+                        f"Failed copying Photos original {dup_item.path} -> {dest}: {exc}"
+                    )
+            summary.records.append(record)
+        else:
+            record = ActionRecord(
+                source_path=str(dup_item.path),
+                destination_path=str(dest),
+                external_match_path=str(keeper_item.path),
+                source_kind=dup_item.source_kind,
+                match_kind=match.match_kind,
+                action="move",
+                file_size=dup_item.size,
+                media_kind=dup_item.media_kind,
+                sha256=match.sha256,
+                dhash=match.dhash,
+                hamming_distance=match.hamming_distance,
+            )
+            if not dry_run:
+                try:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(dup_item.path), str(dest))
+                    summary.files_moved += 1
+                except OSError as exc:
+                    record.error = str(exc)
+                    record.action = "skipped"
+                    summary.errors.append(f"Failed moving {dup_item.path} -> {dest}: {exc}")
+            summary.records.append(record)
+
+    # 4. Add ONLY the extra duplicate Apple Photos items (never the keeper!) to Photos.app album.
+    if not dry_run and photos_records_for_album:
+        uuids = [r.photos_uuid for r in photos_records_for_album if r.photos_uuid]
+        progress(
+            f"Adding {len(uuids)} Apple Photos duplicate(s) to album '{photos_album}'..."
         )
-        if not dry_run:
-            try:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(dup_item.path), str(dest))
-                summary.files_moved += 1
-            except OSError as exc:
-                record.error = str(exc)
-                record.action = "skipped"
-                summary.errors.append(f"Failed moving {dup_item.path} -> {dest}: {exc}")
-        summary.records.append(record)
+        album_result = add_photos_to_album(uuids, album_name=photos_album)
+        summary.photos_added_to_album = album_result.added
+        if album_result.error:
+            summary.photos_album_error = album_result.error
+            summary.errors.append(album_result.error)
+        else:
+            for rec in photos_records_for_album:
+                rec.added_to_photos_album = True
 
     return summary
 

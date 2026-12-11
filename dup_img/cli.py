@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import __version__
 from .deduplicator import (
+    DEFAULT_WITHIN_PHOTOS_ALBUM,
     run_deduplication,
     run_within_deduplication,
     undo_from_manifest,
@@ -99,11 +100,19 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--within-photos",
+        action="store_true",
+        help=(
+            f"Find duplicates INSIDE your Apple Photos library ({DEFAULT_PHOTOS_LIBRARY}) itself, "
+            "keeping 1 original and copying/tagging extra copies in a Photos.app album."
+        ),
+    )
+    parser.add_argument(
         "--keep",
         choices=("oldest", "shortest-path", "newest"),
         default="oldest",
         help=(
-            "With --within, which copy to keep in place: 'oldest' (default, tie-breaks by "
+            "With --within / --within-photos, which copy to keep in place: 'oldest' (default, tie-breaks by "
             "shortest path), 'shortest-path', or 'newest'."
         ),
     )
@@ -140,10 +149,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--photos-album",
-        default=DEFAULT_PHOTOS_ALBUM,
+        default=None,
         help=(
             f"Album name in Photos.app for matched Apple Photos duplicates "
-            f"(default: '{DEFAULT_PHOTOS_ALBUM}')."
+            f"(default: '{DEFAULT_PHOTOS_ALBUM}', or '{DEFAULT_WITHIN_PHOTOS_ALBUM}' with --within-photos)."
         ),
     )
     parser.add_argument(
@@ -228,10 +237,21 @@ def _print_summary(summary: ScanSummary, manifest_path: Path | None, csv_path: P
     print(f"Duplicate Media Scan Summary  [{mode_label} | {scope_tag}]")
     print("=" * 68)
     if is_within:
-        print(
-            f"Target scanned                : {summary.external_images_scanned} image(s), "
-            f"{summary.external_videos_scanned} video(s)"
-        )
+        if summary.external_roots:
+            print(
+                f"Target folder(s) scanned      : {summary.external_images_scanned} image(s), "
+                f"{summary.external_videos_scanned} video(s)"
+            )
+        if summary.photos_library:
+            extra = (
+                f" ({summary.photos_library_cloud_only_skipped} iCloud-only skipped)"
+                if summary.photos_library_cloud_only_skipped
+                else ""
+            )
+            print(
+                f"Apple Photos scanned          : {summary.photos_library_images_scanned} image(s), "
+                f"{summary.photos_library_videos_scanned} video(s){extra}"
+            )
     else:
         print(
             f"External drive scanned        : {summary.external_images_scanned} image(s), "
@@ -403,23 +423,38 @@ def main(argv: list[str] | None = None) -> int:
 
     cache_path = None if args.no_cache else args.cache.expanduser()
 
-    # Mode 1: Self-deduplication within a single drive / folder (--within)
-    if args.within_dirs:
-        if args.external_dirs or args.mac_dirs or args.include_photos or args.photos_library:
+    # Mode 1: Self-deduplication within a drive/folder and/or Apple Photos (--within / --within-photos)
+    if args.within_dirs or args.within_photos:
+        if args.external_dirs or args.mac_dirs:
             print(
-                "--within cannot be combined with --external, --mac-dir, or --include-photos.",
+                "--within / --within-photos cannot be combined with --external or --mac-dir.",
                 file=sys.stderr,
             )
             return 2
-        duplicates_dir = (
-            args.duplicates_dir
-            if args.duplicates_dir is not None
-            else args.within_dirs[0].expanduser() / "Duplicates"
-        )
+
+        photos_library: Path | None = None
+        if args.photos_library is not None:
+            photos_library = args.photos_library
+        elif args.within_photos or args.include_photos:
+            photos_library = DEFAULT_PHOTOS_LIBRARY
+
+        within_targets: list[Path] = args.within_dirs or []
+        if args.duplicates_dir is not None:
+            duplicates_dir = args.duplicates_dir
+        elif within_targets:
+            duplicates_dir = within_targets[0].expanduser() / "Duplicates"
+        else:
+            duplicates_dir = DEFAULT_DUPLICATES_DIR
+
+        photos_album = args.photos_album or DEFAULT_WITHIN_PHOTOS_ALBUM
+
         try:
             summary = run_within_deduplication(
-                target_dirs=args.within_dirs,
+                target_dirs=within_targets,
                 duplicates_dir=duplicates_dir,
+                photos_library=photos_library,
+                photos_album=photos_album,
+                add_photos_album=not args.no_photos_album,
                 media_filter=args.media_type,
                 keep_strategy=args.keep,
                 dry_run=not args.execute,
@@ -452,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     "No external drive specified and none auto-detected under /Volumes.\n"
                     "Connect your hard drive or pass --external /Volumes/YourDriveName "
-                    "(or --within /Volumes/YourDriveName to deduplicate inside a single drive).",
+                    "(or --within /Volumes/YourDriveName or --within-photos).",
                     file=sys.stderr,
                 )
                 return 2
@@ -470,6 +505,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Defaulting --mac-dir to {mac_dirs[0]}")
 
         duplicates_dir = args.duplicates_dir if args.duplicates_dir is not None else DEFAULT_DUPLICATES_DIR
+        photos_album = args.photos_album or DEFAULT_PHOTOS_ALBUM
 
         try:
             summary = run_deduplication(
@@ -481,7 +517,7 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=not args.execute,
                 visual_mode=args.visual,
                 visual_threshold=args.threshold,
-                photos_album=args.photos_album,
+                photos_album=photos_album,
                 add_photos_album=not args.no_photos_album,
                 workers=max(1, args.workers),
                 cache_path=cache_path,

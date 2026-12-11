@@ -866,6 +866,99 @@ class DeduplicatorTests(unittest.TestCase):
             self.assertFalse(dup_jpg.exists())
             self.assertTrue((dups_dir / "sunset_small.jpg").exists())
 
+    def test_within_apple_photos_keeps_one_and_tags_only_extra_copies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "Photos Library.photoslibrary"
+            dups_dir = root / "Duplicates"
+
+            dup_bytes = b"\xff\xd8\xff\xe0" + b"INTERNAL_APPLE_PHOTOS_DUP" * 1000
+            unique_bytes = b"\xff\xd8\xff\xe0" + b"INTERNAL_APPLE_PHOTOS_UNIQUE" * 1000
+
+            uuid_old = "11111111-1111-1111-1111-111111111111"
+            uuid_new = "22222222-2222-2222-2222-222222222222"
+            uuid_uniq = "33333333-3333-3333-3333-333333333333"
+
+            (lib_dir / "originals" / "1").mkdir(parents=True)
+            (lib_dir / "originals" / "2").mkdir(parents=True)
+            (lib_dir / "originals" / "3").mkdir(parents=True)
+
+            p_old = lib_dir / "originals" / "1" / f"{uuid_old}.jpg"
+            p_new = lib_dir / "originals" / "2" / f"{uuid_new}.jpg"
+            p_uniq = lib_dir / "originals" / "3" / f"{uuid_uniq}.jpg"
+            p_old.write_bytes(dup_bytes)
+            p_new.write_bytes(dup_bytes)
+            p_uniq.write_bytes(unique_bytes)
+            os.utime(p_old, (1_700_000_000, 1_700_000_000))
+            os.utime(p_new, (1_700_005_000, 1_700_005_000))
+
+            db_path = lib_dir / "database" / "Photos.sqlite"
+            db_path.parent.mkdir(parents=True)
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                CREATE TABLE ZASSET (
+                    Z_PK INTEGER PRIMARY KEY,
+                    ZUUID TEXT,
+                    ZDIRECTORY TEXT,
+                    ZFILENAME TEXT,
+                    ZTRASHEDSTATE INTEGER,
+                    ZKIND INTEGER
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE ZADDITIONALASSETATTRIBUTES (
+                    Z_PK INTEGER PRIMARY KEY,
+                    ZASSET INTEGER,
+                    ZORIGINALFILENAME TEXT
+                )
+                """
+            )
+            for pk, u, d, orig in (
+                (1, uuid_old, "1", "IMG_ORIG.JPG"),
+                (2, uuid_new, "2", "IMG_COPY.JPG"),
+                (3, uuid_uniq, "3", "IMG_UNIQ.JPG"),
+            ):
+                conn.execute("INSERT INTO ZASSET VALUES (?, ?, ?, ?, 0, 0)", (pk, u, d, f"{u}.jpg"))
+                conn.execute("INSERT INTO ZADDITIONALASSETATTRIBUTES VALUES (?, ?, ?)", (pk, pk, orig))
+            conn.commit()
+            conn.close()
+
+            with patch(
+                "dup_img.deduplicator.add_photos_to_album",
+                return_value=AlbumUpdateResult(
+                    album_name="Duplicates in Apple Photos",
+                    requested=1,
+                    added=1,
+                ),
+            ) as mock_album:
+                rc = cli.main(
+                    [
+                        "--within-photos",
+                        "--photos-library",
+                        str(lib_dir),
+                        "--duplicates-dir",
+                        str(dups_dir),
+                        "--no-cache",
+                        "--quiet",
+                        "--execute",
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            # Both originals inside .photoslibrary remain untouched
+            self.assertTrue(p_old.exists())
+            self.assertTrue(p_new.exists())
+            # ONLY the newer extra duplicate (uuid_new) is copied & added to the album!
+            self.assertTrue((dups_dir / "Photos_Library_Duplicates" / "IMG_COPY_22222222.JPG").exists())
+            self.assertFalse((dups_dir / "Photos_Library_Duplicates" / "IMG_ORIG_11111111.JPG").exists())
+            mock_album.assert_called_once_with(
+                [uuid_new],
+                album_name="Duplicates in Apple Photos",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

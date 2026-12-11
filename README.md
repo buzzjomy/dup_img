@@ -67,7 +67,7 @@ python3 find_duplicates.py \
   1. Open **Photos.app** → **Albums** → **`Duplicates on External Drive`**.
   2. Press `Cmd+A` to select all, then `Cmd+Delete` to move them to Recently Deleted.
 
-### 4. Find duplicates *within* a single drive or folder (`--within`)
+### 4. Find duplicates *within* a single drive, folder, or Apple Photos (`--within` / `--within-photos`)
 
 To deduplicate directly inside an external SSD (keeping one copy in place and moving extra copies into `/Volumes/Photos/Duplicates`):
 
@@ -77,6 +77,16 @@ python3 find_duplicates.py --within "/Volumes/Photos" --report-csv ssd_duplicate
 
 # Execute moves (instant same-drive move into /Volumes/Photos/Duplicates)
 python3 find_duplicates.py --within "/Volumes/Photos" --execute
+```
+
+To find duplicates **inside Apple Photos on your Mac itself** (keeps 1 original, copies extra copies into `~/Pictures/Duplicates/Photos_Library_Duplicates/`, and adds only the extra copies to the **`Duplicates in Apple Photos`** album in Photos.app):
+
+```bash
+# Preview first (exact match — add --visual to also catch resized/re-compressed copies)
+python3 find_duplicates.py --within-photos --report-csv mac_photos_duplicates.csv
+
+# Execute (copies extra duplicates and tags them in Photos.app)
+python3 find_duplicates.py --within-photos --execute
 ```
 
 Use `--keep oldest` (default, tie-breaks by shortest path), `--keep shortest-path`, or `--keep newest` to control which copy stays in place.
