@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dup-img"
+version = "0.1.0"
+description = "Find duplicate images on macOS (folders + Apple Photos) against an external hard drive and safely move Mac duplicates into a Duplicates folder."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+fast-visual = [
+    "Pillow>=10.0.0",
+    "pillow-heif>=0.16.0",
+]
+gdrive = [
+    "google-api-python-client>=2.100.0",
+    "google-auth-oauthlib>=1.1.0",
+    "google-auth-httplib2>=0.1.1",
+]
+
+[project.scripts]
+dup-img = "dup_img.cli:main"
+dup-gdrive = "dup_img.gdrive:main"
+
+[tool.setuptools.packages.find]
+include = ["dup_img*"]

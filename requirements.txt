@@ -1,0 +1,6 @@
+# No packages are strictly required on macOS (Python 3 stdlib + macOS `sips`
+# and `osascript` work out of the box for both exact and --visual modes).
+#
+# Install these optional packages for faster in-process visual (--visual) hashing:
+Pillow>=10.0.0
+pillow-heif>=0.16.0
